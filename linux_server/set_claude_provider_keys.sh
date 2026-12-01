@@ -243,7 +243,12 @@ write_runtime_files() {
   # The format string treats %% as a literal %, so restore the Bash longest-prefix
   # expansion after printf renders the template.
   env_content=${env_content//'${ai_setup_rest%:*}'/'${ai_setup_rest%%:*}'}
-  printf -v ccr_startup_hook '\n# BEGIN ai-coding-setup CCR autostart\nif [[ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]]; then\n  pgrep -f %q >/dev/null 2>&1 || nohup %q >/dev/null 2>&1 &\nfi\n# END ai-coding-setup CCR autostart' \
+  # Only interactive shells autostart CCR: non-interactive shells (the codex/
+  # claude launchers source this file) would otherwise spawn a never-exiting
+  # helper as their child, making "output=$(timeout 90 codex ...)" wait forever.
+  # setsid detaches the helper into its own session so it never holds the
+  # caller's stdio pipe even when it is started, and stdin is closed too.
+  printf -v ccr_startup_hook '\n# BEGIN ai-coding-setup CCR autostart\nif [[ $- == *i* && ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]]; then\n  pgrep -f %q >/dev/null 2>&1 || setsid %q </dev/null >/dev/null 2>&1 &\nfi\n# END ai-coding-setup CCR autostart' \
     "${CCR_AUTOSTART_HELPER}" "${CCR_AUTOSTART_HELPER}"
   env_content+="${ccr_startup_hook}"
   # JD is stored directly here when configured, so restrict the file when it contains that token.
