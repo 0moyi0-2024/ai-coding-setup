@@ -31,7 +31,12 @@ readonly CCR_RUNTIME_FILE="${CCR_DIR}/runtime.env"
 readonly CCR_SYSTEMD_UNIT="ai-coding-setup-ccr.service"
 readonly CCR_AUTOSTART_HELPER="${AGENT_BIN_DIR}/ccr-autostart"
 readonly CCR_PORT_SCAN_START="${AI_SETUP_CCR_PORT_SCAN_START:-3456}"
-readonly VOLCANO_MODEL_CANDIDATES='["deepseek-v4.1-flash","volcengine/deepseek-v4.1-flash","deepseek-v4-flash","deepseek-v4-pro","qwen3.7-plus","qwen3.7-max","qwen3.8-flash","qwen3.8-max","doubao-seed-2.1-pro","MiniMax-M3","glm-5.2","glm-5.3","glm-5.3-flash","zhipu/glm-5.3","hy3","kimi-k2.7-code","kimi-k3","tencent/kimi-k3"]'
+# Only models verified to work with the provisioned token on the endpoint Codex
+# uses. The omitted names (MiniMax-M3, zhipu/glm-5.3, hy3, kimi-k2.7-code,
+# kimi-k3, tencent/kimi-k3) implement chat/completions only and reject the
+# Responses API with HTTP 400, so listing them only adds a failed request and
+# noise per install. Each remaining entry is still re-verified before use.
+readonly VOLCANO_MODEL_CANDIDATES='["deepseek-v4.1-flash","volcengine/deepseek-v4.1-flash","deepseek-v4-flash","deepseek-v4-pro","qwen3.7-plus","qwen3.7-max","qwen3.8-flash","qwen3.8-max","doubao-seed-2.1-pro","glm-5.2","glm-5.3","glm-5.3-flash"]'
 VOLCANO_MODELS='[]'
 BAILIAN_MODELS='[]'
 BLACKAI_GPT_MODELS='[]'
@@ -584,6 +589,7 @@ install_node_runtime() {
   resolved_platform=$(node_platform)
 
   latest_archive=$(curl --fail --silent --show-error --location \
+    --connect-timeout 10 --max-time 60 \
     https://nodejs.org/dist/latest/SHASUMS256.txt |
     awk -v platform="${resolved_platform}" \
       '$2 ~ "^node-v[0-9]+\\.[0-9]+\\.[0-9]+-" platform "\\.tar\\.xz$" {print $2; exit}')
@@ -591,10 +597,25 @@ install_node_runtime() {
   archive_root=${latest_archive%.tar.xz}
   TEMP_DIR=$(mktemp -d "${AGENT_DIR}/.node-download.XXXXXXXX")
   local archive_path="${TEMP_DIR}/${latest_archive}"
-  log "Downloading ${latest_archive}"
-  curl --fail --silent --show-error --location \
-    "https://nodejs.org/dist/latest/${latest_archive}" --output "${archive_path}"
+  local archive_size
+  archive_size=$(curl --fail --silent --show-error --location --head \
+    --connect-timeout 10 --max-time 30 \
+    "https://nodejs.org/dist/latest/${latest_archive}" |
+    awk 'tolower($1) == "content-length:" {gsub("\r", "", $2); print $2; exit}')
+  # A stalled transfer on a FUSE/D_state filesystem otherwise hangs here
+  # forever with no output, which reads as a frozen install. Show progress and
+  # fail loudly instead: --speed-limit/--speed-time aborts a transfer that
+  # drops below 10 KB/s for 120s (covers module directories on slow layers).
+  log "Downloading ${latest_archive}${archive_size:+ ($((archive_size / 1048576)) MiB)}"
+  curl --fail --show-error --location \
+    --connect-timeout 10 --speed-limit 10240 --speed-time 120 \
+    --progress-bar \
+    "https://nodejs.org/dist/latest/${latest_archive}" --output "${archive_path}" || {
+      log "ERROR: Node.js download failed or stalled. On FUSE/overlay filesystems this usually means slow writes; retry or move ${AGENT_DIR} to a bind-mounted fast volume."
+      return 1
+    }
   checksum=$(curl --fail --silent --show-error --location \
+    --connect-timeout 10 --max-time 60 \
     https://nodejs.org/dist/latest/SHASUMS256.txt |
     awk -v archive="${latest_archive}" '$2 == archive {print $1; exit}')
   [[ -n "${checksum}" ]] || die "Missing SHA256 checksum for ${latest_archive}."
@@ -1337,7 +1358,10 @@ select_ccr_ports() {
 
 wait_for_ccr_service() {
   local attempt service_url pid
-  for ((attempt=1; attempt<=30; attempt+=1)); do
+  for ((attempt=1; attempt<=60; attempt+=1)); do
+    if ((attempt == 1)); then
+      log 'Waiting for the CCR management service to become ready'
+    fi
     if [[ -f "${CCR_SERVICE_FILE}" ]]; then
       service_url=$(jq -r '.url // empty' "${CCR_SERVICE_FILE}" 2>/dev/null || true)
       pid=$(jq -r '.pid // 0' "${CCR_SERVICE_FILE}" 2>/dev/null || true)
@@ -1348,7 +1372,7 @@ wait_for_ccr_service() {
     fi
     sleep 1
   done
-  die "CCR management service did not become ready within 30s (missing or incomplete ${CCR_SERVICE_FILE}). Check: systemctl status ${CCR_SYSTEMD_UNIT} and journalctl -u ${CCR_SYSTEMD_UNIT} --no-pager | tail -50"
+  die "CCR management service did not become ready within 60s (missing or incomplete ${CCR_SERVICE_FILE}). Check: systemctl status ${CCR_SYSTEMD_UNIT} and journalctl -u ${CCR_SYSTEMD_UNIT} --no-pager | tail -50"
 }
 
 stop_ccr_autostart_unit() {
@@ -1387,6 +1411,7 @@ stop_ccr_service() {
 
   local pid attempt
   pid=$(service_pid)
+  log "Stopping CCR (this can take up to 20s)"
   ccr stop >/dev/null 2>&1 || true
   [[ -n "${pid}" ]] || return 0
 
@@ -1502,7 +1527,10 @@ probe_ccr_cli() {
       /^[[:space:]]*model_provider[[:space:]]*=/ {print; exit}' "${CODEX_DIR}/config.toml")
     [[ "${provider}" =~ =[[:space:]]*[\"\']claude-code-router[\"\'] ]] || return 1
   fi
-  if grep -Eiq '(HTTP[^[:alnum:]]*401|401[^[:alnum:]]*Unauthorized|unauthorized|invalid or expired API key)' <<<"${output}"; then
+  # Only an explicit authentication rejection should trigger the CCR restart.
+  # A bare "unauthorized" match is too broad: CCR restart windows and upstream
+  # startup chatter emit it without a real credential failure.
+  if grep -Eqi '(HTTP[^[:alnum:]]*401|API key[^[:alnum:]]*(invalid|expired)|invalid or expired API key|authentication_error|invalid_api_key)' <<<"${output}"; then
     return 2
   fi
   return 1
@@ -1523,7 +1551,7 @@ verify_ccr_clients() {
       fi
       ((result != 0)) || break
       if ((result == 2)); then
-        log 'Client authentication rejected; restarting CCR once to refresh persisted profile credentials.'
+        log 'Client authentication rejected; restarting CCR once to refresh persisted profile credentials (this takes 1-4 minutes with no further output).'
         restart_ccr_gateway
         wait_for_ccr_service
         load_ccr_connection
@@ -1645,7 +1673,7 @@ build_ccr_config() {
              key:"claude-sonnet-volcano",
              displayName:"Claude Sonnet (Volcano)",
              enabled:true,
-             match:{exactAliases:["claude-sonnet-4-6"]},
+             match:{exactAliases:["claude-sonnet-4-6","claude-sonnet-5","claude-sonnet-5-5","claude-fable-5","claude-fable-5-1","claude-fable-5-2","claude-haiku-4-5","claude-haiku-5-5"]},
              baseModel:{fixedModel:$volcano_fast_model},
              materialization:{enabled:true}
            } else empty end),
@@ -1654,7 +1682,7 @@ build_ccr_config() {
              key:"claude-opus-volcano",
              displayName:"Claude Opus (Volcano)",
              enabled:true,
-             match:{exactAliases:["claude-opus-4-6"]},
+             match:{exactAliases:["claude-opus-4-6","claude-opus-4-7","claude-opus-4-8","claude-opus-5","claude-opus-5-5"]},
              baseModel:{fixedModel:$volcano_pro_model},
              materialization:{enabled:true}
            } else empty end)
@@ -1692,6 +1720,7 @@ save_ccr_config() {
 
 restart_ccr_gateway() {
   stop_ccr_service
+  log 'Starting CCR gateway'
   start_ccr_service gateway
 }
 
@@ -1780,9 +1809,18 @@ build_claude_settings() {
           | del(.["claude-haiku-4-5-20251001"]))
           + {
               "claude-sonnet-4-6":$volcano_fast_model,
+              "claude-sonnet-5":$volcano_fast_model,
+              "claude-sonnet-5-5":$volcano_fast_model,
               "claude-opus-4-6":$volcano_pro_model,
               "claude-opus-4-7":$volcano_pro_model,
-              "claude-fable-5":$volcano_fast_model
+              "claude-opus-4-8":$volcano_pro_model,
+              "claude-opus-5":$volcano_pro_model,
+              "claude-opus-5-5":$volcano_pro_model,
+              "claude-fable-5":$volcano_fast_model,
+              "claude-fable-5-1":$volcano_fast_model,
+              "claude-fable-5-2":$volcano_fast_model,
+              "claude-haiku-4-5":$volcano_fast_model,
+              "claude-haiku-5-5":$volcano_fast_model
             })
       else . end' <<<"${settings}"
 }
