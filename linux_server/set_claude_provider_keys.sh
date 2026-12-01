@@ -1386,19 +1386,61 @@ stop_ccr_autostart_unit() {
   fi
 }
 
+ccr_tool_pids() {
+  # Collect PIDs of CCR processes belonging to THIS install directory.
+  # pgrep -f matches command-line substrings, which can also match non-CCR
+  # processes that merely mention the path (e.g. a wrapping shell). Verify each
+  # candidate by inspecting its actual argv so we never signal the wrong process.
+  local current_pid=$1 pid arg match
+  command_exists pgrep || return 0
+  {
+    pgrep -f "${NODE_INSTALL_DIR}/lib/node_modules/@musistudio/claude-code-router" 2>/dev/null || true
+    pgrep -f "${CCR_AUTOSTART_HELPER}" 2>/dev/null || true
+  } | sort -u | while read -r pid; do
+    [[ "${pid}" == "${current_pid}" ]] && continue
+    [[ -r "/proc/${pid}/cmdline" ]] || continue
+    match=0
+    while IFS= read -r arg; do
+      case "${arg}" in
+        "${NODE_INSTALL_DIR}/lib/node_modules/@musistudio/claude-code-router"*)
+          match=1; break ;;
+        "${CCR_AUTOSTART_HELPER}")
+          match=1; break ;;
+      esac
+    done < <(tr '\0' '\n' < "/proc/${pid}/cmdline" 2>/dev/null)
+    if [[ "${match}" -eq 1 ]]; then
+      printf '%s\n' "${pid}"
+    fi
+  done || true
+}
+
 wait_for_ccr_processes_stopped() {
-  local attempt current_pid
+  local current_pid waiter pids
   command_exists pgrep || return 0
   current_pid=$$
-  for ((attempt=1; attempt<=20; attempt+=1)); do
-    if ! pgrep -f "${NODE_INSTALL_DIR}/lib/node_modules/@musistudio/claude-code-router" |
-         grep -vqx "${current_pid}" &&
-       ! pgrep -f "${CCR_AUTOSTART_HELPER}" |
-         grep -vqx "${current_pid}"; then
-      return 0
-    fi
+
+  for ((waiter=1; waiter<=5; waiter+=1)); do
+    pids=$(ccr_tool_pids "${current_pid}")
+    [[ -z "${pids}" ]] && return 0
     sleep 1
   done
+
+  log "CCR processes still running (${pids//$'\n'/ }); sending SIGTERM"
+  kill -TERM ${pids} 2>/dev/null || true
+  for ((waiter=1; waiter<=10; waiter+=1)); do
+    pids=$(ccr_tool_pids "${current_pid}")
+    [[ -z "${pids}" ]] && return 0
+    sleep 1
+  done
+
+  log "CCR processes ignored SIGTERM (${pids//$'\n'/ }); sending SIGKILL"
+  kill -KILL ${pids} 2>/dev/null || true
+  for ((waiter=1; waiter<=5; waiter+=1)); do
+    pids=$(ccr_tool_pids "${current_pid}")
+    [[ -z "${pids}" ]] && return 0
+    sleep 1
+  done
+
   die "CCR or its autostart helper is still running; cannot update the tool installation safely."
 }
 
@@ -1419,7 +1461,8 @@ stop_ccr_service() {
     kill -0 "${pid}" 2>/dev/null || return 0
     sleep 1
   done
-  die "CCR PID ${pid} is still running after 'ccr stop'."
+  log "CCR PID ${pid} is still running after 'ccr stop'; will force-terminate below"
+  return 0
 }
 
 start_ccr_service() {
