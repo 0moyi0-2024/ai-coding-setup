@@ -978,8 +978,11 @@ probe_responses_models() {
       -H 'content-type: application/json' \
       --data-binary "${payload}" "${base_url%/}/responses" 2>/dev/null || true)
     if [[ "${status}" =~ ^2[0-9][0-9]$ ]]; then
+      # Preserve candidate order: consumers (e.g. CCR's default-model fallback)
+      # pick models[0], so the best-priority model must stay first. jq's unique
+      # would re-sort the array lexically and bury deepseek-v4.1-flash.
       verified_models=$(jq -c --arg model "${model}" \
-        '. + [$model] | unique' <<<"${verified_models}")
+        'if index($model) == null then . + [$model] else . end' <<<"${verified_models}")
       log "${label}: ${model} is available"
     else
       log "${label}: ${model} is unavailable for this token (HTTP ${status:-request-failed})"
@@ -1694,7 +1697,12 @@ build_ccr_config() {
            (if $volcano_key != "" and ($volcano_models | length) > 0 then {
              id:"volcano-ai-gateway", name:"火山AI网关", enabled:true,
              baseUrl:"https://st8tp3ajl0df3n8b8l8qu.apigateway-cn-beijing.volceapi.com/v1",
-             apiKey:$volcano_key, type:"openai_chat_completions", models:$volcano_models
+             apiKey:$volcano_key, type:"openai_chat_completions",
+             # CCR falls back to models[0] for the default model, so pin the
+             # preferred fast model to the front of the list.
+             models:(if $volcano_fast_model != "" and ($volcano_models | index($volcano_fast_model)) != null
+                     then [$volcano_fast_model] + [$volcano_models[] | select(. != $volcano_fast_model)]
+                     else $volcano_models end)
            } else empty end),
            (if $bailian_key != "" and ($bailian_models | length) > 0 then {
              id:"bailian", name:"蓝区百炼", enabled:true,
@@ -1823,7 +1831,8 @@ build_claude_settings() {
   local volcano_pro_model=${5:-}
   jq --arg key "${local_key}" --arg gateway_url "${gateway_url}" \
     --arg volcano_fast_model "${volcano_fast_model}" \
-    --arg volcano_pro_model "${volcano_pro_model}" '
+    --arg volcano_pro_model "${volcano_pro_model}" \
+    --argjson volcano_models "${VOLCANO_MODELS:-[]}" '
     .env = ((.env // {})
       | del(
           .ANTHROPIC_API_KEY,
@@ -1852,6 +1861,23 @@ build_claude_settings() {
       end
     | .model = "sonnet"
     | .permissions = ((.permissions // {}) + {defaultMode:"acceptEdits"})
+    # The gateway encodes discovered ids as "anthropic/claude-ccr-h<hex>", which
+    # /v1/messages rejects or hangs on, so gateway discovery is left off and the
+    # picker lists the bare model names that the gateway actually accepts.
+    | if ($volcano_fast_model != "" and ($volcano_models | length) > 0) then
+        ($volcano_models
+          | if (index($volcano_fast_model)) != null
+            then [$volcano_fast_model] + [.[] | select(. != $volcano_fast_model)]
+            else . end) as $ordered
+        | .modelPicker = {
+            replaceBuiltInOptions: true,
+            options: ($ordered | map({
+              model: .,
+              label: .,
+              behavesAs: (if test("pro|max") then "claude-opus-4-6" else "claude-sonnet-4-6" end)
+            }))
+          }
+      else . end
     | if $volcano_fast_model != "" then
         .modelOverrides = (((.modelOverrides // {})
           | del(.["claude-haiku-4-5-20251001"]))
